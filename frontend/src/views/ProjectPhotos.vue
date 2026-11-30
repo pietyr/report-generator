@@ -166,6 +166,8 @@ watch(id, async () => {
       :project="project"
       :disabled="processing"
       :cache-key="cacheKey"
+      return-to="photos"
+      :focus-id="typeof route.query.photo === 'string' ? route.query.photo : undefined"
       @busy="editingPhotos = $event"
     />
 

@@ -3,7 +3,10 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { ensureJpegPath, isHeic } from './heic.js'
 
-export type PhotoVariant = 'thumb' | 'preview' | 'full'
+export type PhotoVariant = 'thumb' | 'preview' | 'full' | 'edit'
+
+/** Longest side of the working copy shown in the in-browser photo editor. */
+const EDIT_MAX_SIZE = 3000
 
 export type PreparedPaths = {
   source: string
@@ -18,7 +21,7 @@ function rotatedPath(source: string, rotation: number) {
   return path.join(path.dirname(source), `${base}_rotated_${rotation}.png`)
 }
 
-function derivativePath(fullPath: string, kind: 'preview' | 'thumb') {
+function derivativePath(fullPath: string, kind: 'preview' | 'thumb' | 'edit') {
   const dir = path.dirname(fullPath)
   const base = path.basename(fullPath, path.extname(fullPath))
   return path.join(dir, `${base}_${kind}.jpg`)
@@ -87,6 +90,37 @@ export async function preparePhotoDerivatives(
   return { source, full, preview, thumb }
 }
 
+/**
+ * Working copy for the in-browser editor: EXIF orientation applied, but without
+ * the user's rotation (the editor rotates it itself, so rotating is instant).
+ */
+export async function resolveEditVariant(
+  absPath: string,
+  originalName?: string,
+): Promise<{ path: string; fullPath: string }> {
+  const cached = derivativePath(absPath, 'edit')
+  if (!needsHeicConvert(absPath, originalName) && isFresh(absPath, cached)) {
+    return { path: cached, fullPath: absPath }
+  }
+  return withImageQueue(async () => {
+    const source = await ensureJpegPath(absPath, originalName)
+    const out = derivativePath(source, 'edit')
+    if (!isFresh(source, out)) {
+      await sharp(source)
+        .autoOrient()
+        .resize({
+          width: EDIT_MAX_SIZE,
+          height: EDIT_MAX_SIZE,
+          fit: 'inside',
+          withoutEnlargement: true,
+        })
+        .jpeg({ quality: 88 })
+        .toFile(out)
+    }
+    return { path: out, fullPath: source }
+  })
+}
+
 /** Fast path: if derivatives exist, return without queue; otherwise prepare. */
 export async function resolvePhotoVariant(
   absPath: string,
@@ -130,6 +164,7 @@ export async function resolvePhotoVariant(
 
 /** Remove the source and cached variants, including all saved orientations. */
 export function removePhotoFiles(source: string) {
+  fs.rmSync(derivativePath(source, 'edit'), { force: true })
   for (const rotation of [0, 90, 180, 270]) {
     const full = rotatedPath(source, rotation)
     for (const file of [full, derivativePath(full, 'preview'), derivativePath(full, 'thumb')]) {

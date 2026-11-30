@@ -14,6 +14,7 @@ import { getJob, startGenerateJob } from './jobs.js'
 import { heicToJpeg, isHeic } from './heic.js'
 import {
   preparePhotoDerivatives,
+  resolveEditVariant,
   resolvePhotoVariant,
   removePhotoFiles,
   withImageQueue,
@@ -678,10 +679,13 @@ app.get<{
 
   const raw = (req.query.size || 'preview').toLowerCase()
   const size: PhotoVariant =
-    raw === 'thumb' || raw === 'full' ? raw : 'preview'
+    raw === 'thumb' || raw === 'full' || raw === 'edit' ? raw : 'preview'
 
   try {
-    const resolved = await resolvePhotoVariant(abs, photo.original_name, size, photo.rotation)
+    const resolved =
+      size === 'edit'
+        ? await resolveEditVariant(abs, photo.original_name)
+        : await resolvePhotoVariant(abs, photo.original_name, size, photo.rotation)
     if (resolved.fullPath !== abs) {
       const jpegRel = path.relative(
         projectDir(req.params.id),
@@ -853,6 +857,8 @@ app.get<{ Params: { id: string } }>(
             tierIds: [],
           }
         : null,
+      // Lets the client preload the following photo while the current one is tagged.
+      upcomingId: untagged[1]?.id ?? null,
     }
   },
 )

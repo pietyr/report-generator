@@ -187,12 +187,14 @@ export const api = {
       tagged: number
       remaining: number
       next: Photo | null
+      upcomingId: string | null
     }>(`/api/projects/${id}/tagging/next`),
   categories: () => request<Category[]>('/api/categories'),
   photoUrl: (
     projectId: string,
     photoId: string,
-    size: 'thumb' | 'preview' | 'full' = 'preview',
+    /** 'edit' = working copy for the editor: without the user's rotation and edits. */
+    size: 'thumb' | 'preview' | 'full' | 'edit' = 'preview',
     rotation = 0,
   ) => `/api/projects/${projectId}/photos/${photoId}/file?size=${size}&rotation=${rotation}`,
   preparePhotos: (id: string) =>

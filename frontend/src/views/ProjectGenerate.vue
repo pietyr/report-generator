@@ -186,7 +186,11 @@ const canGenerate = computed(
   () => !!project.value && selectedReportCount.value > 0,
 )
 
-onMounted(load)
+onMounted(async () => {
+  await load()
+  // Coming back from the photo editor after saving changes.
+  if (route.query.changed) photosChanged.value = true
+})
 watch(id, load)
 watch(
   reportOptionIds,
@@ -309,6 +313,8 @@ onUnmounted(stopPoll)
       v-model:photos="photos"
       :project="project"
       :disabled="generating"
+      return-to="generate"
+      :focus-id="typeof route.query.photo === 'string' ? route.query.photo : undefined"
       @busy="editingPhotos = $event"
       @changed="photosChanged = true; done = false"
     />
