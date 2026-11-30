@@ -739,51 +739,48 @@ app.patch<{
   }
   const now = new Date().toISOString()
 
-  if (excluded === true) {
+  // Excluding a photo only hides it from reports: its type and assignments are
+  // kept, so it can be restored later without tagging it again.
+  if (category !== undefined) {
     db.prepare(
-      `UPDATE photos SET excluded = 1, category = NULL, tagged_at = ? WHERE id = ?`,
-    ).run(now, req.params.photoId)
+      `UPDATE photos SET category = ?, tagged_at = ? WHERE id = ?`,
+    ).run(category, now, req.params.photoId)
+  }
+  if (excluded !== undefined) {
+    db.prepare(`UPDATE photos SET excluded = ?, tagged_at = ? WHERE id = ?`).run(
+      excluded ? 1 : 0,
+      now,
+      req.params.photoId,
+    )
+  } else if (category !== undefined) {
+    // Setting a type without an explicit flag means the photo is used again.
+    db.prepare(`UPDATE photos SET excluded = 0 WHERE id = ?`).run(
+      req.params.photoId,
+    )
+  }
+  if (partnerIds !== undefined) {
     db.prepare('DELETE FROM photo_partners WHERE photo_id = ?').run(
       req.params.photoId,
     )
+    const ins = db.prepare(
+      'INSERT INTO photo_partners (photo_id, partner_id) VALUES (?, ?)',
+    )
+    for (const pid of partnerIds) ins.run(req.params.photoId, pid)
+  }
+  if (tierIds !== undefined) {
     db.prepare('DELETE FROM photo_tiers WHERE photo_id = ?').run(
       req.params.photoId,
     )
-  } else {
-    if (category !== undefined) {
-      db.prepare(
-        `UPDATE photos SET category = ?, excluded = 0, tagged_at = ? WHERE id = ?`,
-      ).run(category, now, req.params.photoId)
-    }
-    if (excluded === false) {
-      db.prepare(`UPDATE photos SET excluded = 0 WHERE id = ?`).run(
-        req.params.photoId,
-      )
-    }
-    if (partnerIds !== undefined) {
-      db.prepare('DELETE FROM photo_partners WHERE photo_id = ?').run(
-        req.params.photoId,
-      )
-      const ins = db.prepare(
-        'INSERT INTO photo_partners (photo_id, partner_id) VALUES (?, ?)',
-      )
-      for (const pid of partnerIds) ins.run(req.params.photoId, pid)
-    }
-    if (tierIds !== undefined) {
-      db.prepare('DELETE FROM photo_tiers WHERE photo_id = ?').run(
-        req.params.photoId,
-      )
-      const ins = db.prepare(
-        'INSERT INTO photo_tiers (photo_id, tier_id) VALUES (?, ?)',
-      )
-      for (const tid of tierIds) ins.run(req.params.photoId, tid)
-    }
-    if (category !== undefined || partnerIds !== undefined || tierIds !== undefined) {
-      db.prepare(`UPDATE photos SET tagged_at = ? WHERE id = ?`).run(
-        now,
-        req.params.photoId,
-      )
-    }
+    const ins = db.prepare(
+      'INSERT INTO photo_tiers (photo_id, tier_id) VALUES (?, ?)',
+    )
+    for (const tid of tierIds) ins.run(req.params.photoId, tid)
+  }
+  if (category !== undefined || partnerIds !== undefined || tierIds !== undefined) {
+    db.prepare(`UPDATE photos SET tagged_at = ? WHERE id = ?`).run(
+      now,
+      req.params.photoId,
+    )
   }
 
   if (rotation !== undefined) {

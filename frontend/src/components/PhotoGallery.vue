@@ -41,10 +41,18 @@ onMounted(async () => {
   }
 })
 
-function categoryLabel(photo: Photo) {
-  if (photo.excluded === 1) return 'Pominięte w raporcie'
+function typeLabel(photo: Photo) {
   if (photo.category === null) return 'Bez tagu'
   return categories.value.find((c) => c.id === photo.category)?.label || `Kategoria ${photo.category}`
+}
+
+function categoryLabel(photo: Photo) {
+  if (photo.excluded === 1) {
+    return photo.category === null
+      ? 'Pominięte w raporcie'
+      : `Pominięte w raporcie (${typeLabel(photo)})`
+  }
+  return typeLabel(photo)
 }
 
 function assignments(photo: Photo) {
@@ -86,8 +94,7 @@ function closeEditor() {
 
 async function save() {
   if (!selected.value || blocked.value) return
-  if (!excluded.value && category.value === null &&
-    (selected.value.category !== null || selected.value.excluded === 1)) {
+  if (!excluded.value && category.value === null && selected.value.category !== null) {
     editError.value = 'Wybierz typ zdjęcia lub zaznacz pominięcie w raporcie.'
     return
   }
@@ -110,6 +117,31 @@ async function save() {
     editError.value = e instanceof Error ? e.message : String(e)
   } finally {
     saving.value = false
+  }
+}
+
+/** Hide the photo from reports (or bring it back) without losing its tags. */
+async function toggleExcluded(photo: Photo) {
+  if (blocked.value) return
+  const exclude = photo.excluded !== 1
+  saving.value = true
+  emit('busy', true)
+  error.value = ''
+  notice.value = ''
+  try {
+    const updated = await api.tagPhoto(props.project.id, photo.id, { excluded: exclude })
+    emit('update:photos', props.photos.map((p) => p.id === updated.id ? updated : p))
+    emit('changed')
+    notice.value = exclude
+      ? `Zdjęcie „${photo.original_name}” zostanie pominięte w raportach. Tagi zostały zachowane.`
+      : updated.category === null
+        ? `Przywrócono zdjęcie „${photo.original_name}”. Nie ma jeszcze typu — pojawi się ponownie w tagowaniu.`
+        : `Przywrócono zdjęcie „${photo.original_name}” do raportów.`
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    saving.value = false
+    emit('busy', false)
   }
 }
 
@@ -137,7 +169,7 @@ async function remove(photo: Photo) {
 <template>
   <section class="card stack" aria-label="Przegląd zdjęć">
     <h2>Przegląd zdjęć</h2>
-    <p class="muted intro">Przed wygenerowaniem raportu możesz zmienić tagi, obrócić lub usunąć zdjęcia z projektu.</p>
+    <p class="muted intro">Przed wygenerowaniem raportu możesz zmienić tagi, obrócić zdjęcia, pominąć je w raportach (bez utraty tagów) lub usunąć z projektu.</p>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <p v-if="notice" class="ok" role="status">{{ notice }}</p>
     <div v-if="photos.length" class="thumbs">
@@ -148,11 +180,16 @@ async function remove(photo: Photo) {
         <div class="meta stack">
           <strong class="filename" :title="photo.original_name">{{ photo.original_name }}</strong>
           <span class="photo-tag">{{ categoryLabel(photo) }}</span>
-          <span v-if="photo.excluded !== 1 && photo.category !== null" class="muted">{{ assignments(photo) }}</span>
+          <span v-if="photo.category !== null" class="muted">{{ assignments(photo) }}</span>
           <div class="row actions">
             <button class="btn secondary" :disabled="blocked" :aria-label="`Zmień tag: ${photo.original_name}`" @click="edit(photo)">Zmień tag</button>
             <button class="btn secondary" :disabled="blocked" :aria-label="`Obróć: ${photo.original_name}`" @click="edit(photo)">Obróć</button>
-            <button class="btn danger" :disabled="blocked" :aria-label="`Usuń: ${photo.original_name}`" @click="remove(photo)">Usuń</button>
+            <button class="btn secondary" :disabled="blocked"
+              :aria-label="`${photo.excluded === 1 ? 'Przywróć' : 'Pomiń w raporcie'}: ${photo.original_name}`"
+              :title="photo.excluded === 1 ? 'Przywróć zdjęcie do raportów' : 'Nie używaj tego zdjęcia w raportach (plik i tagi zostają)'"
+              @click="toggleExcluded(photo)">{{ photo.excluded === 1 ? 'Przywróć' : 'Pomiń' }}</button>
+            <button class="btn danger" :disabled="blocked" :aria-label="`Usuń: ${photo.original_name}`"
+              title="Usuń plik zdjęcia z projektu" @click="remove(photo)">Usuń</button>
           </div>
         </div>
       </article>
