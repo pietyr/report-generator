@@ -8,10 +8,35 @@ export type EditRect = { x: number; y: number; w: number; h: number }
 
 export type PhotoEdits = {
   crop?: EditRect
+  /** Areas pixelated in the report (anonymisation), e.g. names in a chat. */
+  redactions?: EditRect[]
 }
 
 /** Smallest crop side, as a fraction of the image side. */
 const MIN_CROP = 0.02
+/** Smaller anonymised areas are ignored (accidental clicks). */
+const MIN_REDACTION = 0.002
+const MAX_REDACTIONS = 500
+
+/**
+ * Pixelation block size for one area, in pixels of the (rotated) photo:
+ * at least 1/80 of the photo's longer side (24px on a 1920px screenshot) and
+ * at least 1/4 of the area's shorter side, so even large text (a banner, a
+ * slide title) ends up only ~4 blocks high and unreadable. The editor preview
+ * uses the same formula (frontend/src/photoEdits.ts).
+ */
+export function pixelBlockSize(
+  width: number,
+  height: number,
+  areaWidth: number,
+  areaHeight: number,
+) {
+  return Math.max(
+    4,
+    Math.round(Math.max(width, height) / 80),
+    Math.round(Math.min(areaWidth, areaHeight) / 4),
+  )
+}
 
 function clamp01(n: number) {
   return Math.min(1, Math.max(0, n))
@@ -52,6 +77,18 @@ export function parseEdits(input: unknown): PhotoEdits | null {
     }
     if (!isWholeImage(crop)) edits.crop = crop
   }
+  if (raw.redactions !== undefined && raw.redactions !== null) {
+    if (!Array.isArray(raw.redactions) || raw.redactions.length > MAX_REDACTIONS) {
+      throw new Error('Nieprawidłowe obszary anonimizacji')
+    }
+    const redactions: EditRect[] = []
+    for (const item of raw.redactions) {
+      const rect = parseRect(item)
+      if (!rect) throw new Error('Nieprawidłowy obszar anonimizacji')
+      if (rect.w >= MIN_REDACTION && rect.h >= MIN_REDACTION) redactions.push(rect)
+    }
+    if (redactions.length) edits.redactions = redactions
+  }
   return Object.keys(edits).length ? edits : null
 }
 
@@ -83,6 +120,9 @@ export function rotateEdits(edits: PhotoEdits | null, degrees: number): PhotoEdi
   if (!edits) return null
   const out: PhotoEdits = {}
   if (edits.crop) out.crop = rotateRect(edits.crop, degrees)
+  if (edits.redactions) {
+    out.redactions = edits.redactions.map((r) => rotateRect(r, degrees))
+  }
   return out
 }
 

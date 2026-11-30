@@ -2,7 +2,12 @@ import sharp from 'sharp'
 import fs from 'node:fs'
 import path from 'node:path'
 import { ensureJpegPath, isHeic } from './heic.js'
-import { editsKey, type EditRect, type PhotoEdits } from './edits.js'
+import {
+  editsKey,
+  pixelBlockSize,
+  type EditRect,
+  type PhotoEdits,
+} from './edits.js'
 
 export type PhotoVariant = 'thumb' | 'preview' | 'full' | 'edit'
 
@@ -37,6 +42,56 @@ function rectToPixels(r: EditRect, width: number, height: number) {
   return { left, top, width: right - left, height: bottom - top }
 }
 
+type RawInfo = { width: number; height: number; channels: 1 | 2 | 3 | 4 }
+
+/**
+ * Replaces each area with large single-colour blocks (block grid starts at the
+ * area's corner). Every block is the average colour of the pixels it covers,
+ * so the original content cannot be recovered from the report.
+ */
+async function pixelate(data: Buffer, raw: RawInfo, areas: EditRect[]) {
+  const layers = await Promise.all(
+    areas.map(async (area) => {
+      const px = rectToPixels(area, raw.width, raw.height)
+      const block = pixelBlockSize(raw.width, raw.height, px.width, px.height)
+      const cols = Math.ceil(px.width / block)
+      const rows = Math.ceil(px.height / block)
+      const small = await sharp(data, { raw })
+        .extract(px)
+        .resize(cols, rows, { fit: 'fill', kernel: 'cubic' })
+        .raw()
+        .toBuffer()
+      const blocks = await sharp(small, {
+        raw: { width: cols, height: rows, channels: raw.channels },
+      })
+        .resize(cols * block, rows * block, { fit: 'fill', kernel: 'nearest' })
+        .extract({ left: 0, top: 0, width: px.width, height: px.height })
+        .raw()
+        .toBuffer()
+      return {
+        input: blocks,
+        raw: { width: px.width, height: px.height, channels: raw.channels },
+        left: px.left,
+        top: px.top,
+      }
+    }),
+  )
+  // sharp composites after any other operation, so materialise the result
+  // before cropping. Compositing may add an alpha channel, hence the info.
+  const out = await sharp(data, { raw })
+    .composite(layers)
+    .raw()
+    .toBuffer({ resolveWithObject: true })
+  return {
+    data: out.data,
+    raw: {
+      width: out.info.width,
+      height: out.info.height,
+      channels: out.info.channels,
+    } as RawInfo,
+  }
+}
+
 /**
  * Applies rotation and edits to the original. Always starts from the original
  * file, so repeated edits never degrade quality, and never modifies it.
@@ -47,18 +102,23 @@ async function renderEdited(
   rotation: number,
   edits: PhotoEdits,
 ) {
-  const { data, info } = await sharp(source)
-    .autoOrient()
-    .rotate(rotation)
-    .raw()
-    .toBuffer({ resolveWithObject: true })
-  const raw = { width: info.width, height: info.height, channels: info.channels }
-  let img = sharp(data, { raw })
+  let pipeline = sharp(source).autoOrient().rotate(rotation)
+  // Semi-transparent blocks would let the original show through when blended
+  // over it, so photos with anonymised areas are put on white (as on the
+  // slide); the blocks are then fully opaque and simply cover the area.
+  if (edits.redactions?.length) pipeline = pipeline.flatten({ background: '#ffffff' })
+  const { data, info } = await pipeline.raw().toBuffer({ resolveWithObject: true })
+  let pixels = { data, raw: { width: info.width, height: info.height, channels: info.channels } }
+  if (edits.redactions?.length) {
+    pixels = await pixelate(pixels.data, pixels.raw, edits.redactions)
+  }
+  // Crop last: redaction rectangles are relative to the uncropped photo.
+  let img = sharp(pixels.data, { raw: pixels.raw })
   if (edits.crop) {
-    img = img.extract(rectToPixels(edits.crop, info.width, info.height))
+    img = img.extract(rectToPixels(edits.crop, pixels.raw.width, pixels.raw.height))
   }
   if (path.extname(out) === '.png') await img.png().toFile(out)
-  else await img.jpeg({ quality: 92 }).toFile(out)
+  else await img.removeAlpha().jpeg({ quality: 92 }).toFile(out)
 }
 
 function derivativePath(fullPath: string, kind: 'preview' | 'thumb' | 'edit') {

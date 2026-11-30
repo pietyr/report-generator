@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { pixelBlockSize, type EditRect } from '../photoEdits'
 
 /**
  * Shows a photo's editor working copy on a canvas, rotated client-side so that
@@ -11,6 +12,8 @@ const props = defineProps<{
   src: string
   /** Clockwise rotation in degrees: 0, 90, 180 or 270. */
   rotation: number
+  /** Areas shown pixelated, exactly like in the report. */
+  redactions?: EditRect[]
 }>()
 
 const emit = defineEmits<{
@@ -140,20 +143,79 @@ function onPointerUp(e: PointerEvent) {
   panning.value = false
 }
 
+/** Rotated, unedited photo; pixelation always samples from this copy. */
+let base: HTMLCanvasElement | null = null
+let baseKey = ''
+
+function rotatedBase(img: HTMLImageElement, w: number, h: number) {
+  const key = `${img.src}|${props.rotation}`
+  if (base && baseKey === key) return base
+  base = document.createElement('canvas')
+  base.width = w
+  base.height = h
+  const ctx = base.getContext('2d')!
+  ctx.translate(w / 2, h / 2)
+  ctx.rotate((props.rotation * Math.PI) / 180)
+  ctx.drawImage(img, -img.naturalWidth / 2, -img.naturalHeight / 2)
+  baseKey = key
+  return base
+}
+
+/**
+ * Same pixelation as the server (backend/src/images.ts): blocks start at the
+ * area's corner and each block is the average colour of what it covers.
+ */
+function pixelate(
+  ctx: CanvasRenderingContext2D,
+  source: HTMLCanvasElement,
+  areas: EditRect[],
+) {
+  const { width: w, height: h } = source
+  const small = document.createElement('canvas')
+  const sctx = small.getContext('2d')!
+  for (const a of areas) {
+    const left = Math.min(w - 1, Math.max(0, Math.round(a.x * w)))
+    const top = Math.min(h - 1, Math.max(0, Math.round(a.y * h)))
+    const pw = Math.min(w, Math.max(left + 1, Math.round((a.x + a.w) * w))) - left
+    const ph = Math.min(h, Math.max(top + 1, Math.round((a.y + a.h) * h))) - top
+    const block = pixelBlockSize(w, h, pw, ph)
+    const cols = Math.ceil(pw / block)
+    const rows = Math.ceil(ph / block)
+    small.width = cols
+    small.height = rows
+    sctx.imageSmoothingEnabled = true
+    sctx.imageSmoothingQuality = 'high'
+    sctx.drawImage(source, left, top, pw, ph, 0, 0, cols, rows)
+    ctx.save()
+    ctx.beginPath()
+    ctx.rect(left, top, pw, ph)
+    ctx.clip()
+    ctx.imageSmoothingEnabled = false
+    ctx.drawImage(small, 0, 0, cols, rows, left, top, cols * block, rows * block)
+    ctx.restore()
+  }
+}
+
+let frame = 0
+function scheduleDraw() {
+  cancelAnimationFrame(frame)
+  frame = requestAnimationFrame(draw)
+}
+
 function draw() {
   const img = image.value
   const el = canvas.value
   if (!img || !el) return
   const { w, h } = imageSize.value
-  el.width = w
-  el.height = h
+  const source = rotatedBase(img, w, h)
+  if (el.width !== w || el.height !== h) {
+    el.width = w
+    el.height = h
+  }
   const ctx = el.getContext('2d')
   if (!ctx) return
-  ctx.save()
-  ctx.translate(w / 2, h / 2)
-  ctx.rotate((props.rotation * Math.PI) / 180)
-  ctx.drawImage(img, -img.naturalWidth / 2, -img.naturalHeight / 2)
-  ctx.restore()
+  ctx.drawImage(source, 0, 0)
+  if (props.redactions?.length) pixelate(ctx, source, props.redactions)
 }
 
 let loadToken = 0
@@ -168,7 +230,7 @@ function load(src: string) {
     if (token !== loadToken) return
     image.value = img
     loading.value = false
-    requestAnimationFrame(draw)
+    scheduleDraw()
     emit('loaded')
   }
   img.onerror = () => {
@@ -192,10 +254,15 @@ onMounted(() => {
   if (viewport.value) observer.observe(viewport.value)
   load(props.src)
 })
-onBeforeUnmount(() => observer?.disconnect())
+onBeforeUnmount(() => {
+  observer?.disconnect()
+  cancelAnimationFrame(frame)
+  base = null
+})
 
 watch(() => props.src, load)
-watch(() => props.rotation, () => requestAnimationFrame(draw))
+watch(() => props.rotation, scheduleDraw)
+watch(() => props.redactions, scheduleDraw, { deep: true })
 // New photo, rotation or window size: start again from the fitted view.
 watch(fit, resetView)
 
@@ -287,11 +354,12 @@ defineExpose({ imageSize })
 }
 .hud {
   position: absolute;
-  top: 0.6rem;
+  bottom: 0.6rem;
   left: 0.6rem;
-  right: 0.6rem;
+  /* Leave room for the zoom toolbar in the bottom-right corner. */
+  right: 16rem;
   display: flex;
-  justify-content: center;
+  justify-content: flex-start;
   pointer-events: none;
 }
 .zoom-bar {
