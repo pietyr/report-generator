@@ -35,7 +35,12 @@ async function loadMeta() {
   ])
 }
 
-async function loadNext() {
+/**
+ * Consecutive photos usually show the same kind of thing, so the photo type
+ * stays selected between photos. Companies and tiers are cleared, because
+ * un-ticking several of them would take longer than ticking them again.
+ */
+async function loadNext(opts: { keepCategory?: boolean } = {}) {
   error.value = ''
   imgError.value = ''
   imgLoaded.value = false
@@ -44,7 +49,7 @@ async function loadNext() {
   tagged.value = res.tagged
   remaining.value = res.remaining
   current.value = res.next
-  category.value = null
+  if (!opts.keepCategory) category.value = null
   partnerIds.value = []
   tierIds.value = []
 }
@@ -75,7 +80,7 @@ async function saveAndNext() {
       partnerIds: partnerIds.value,
       tierIds: tierIds.value,
     })
-    await loadNext()
+    await loadNext({ keepCategory: true })
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
   } finally {
@@ -89,7 +94,7 @@ async function skip() {
   error.value = ''
   try {
     await api.tagPhoto(id.value, current.value.id, { excluded: true })
-    await loadNext()
+    await loadNext({ keepCategory: true })
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
   } finally {
