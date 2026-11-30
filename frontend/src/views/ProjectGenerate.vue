@@ -189,7 +189,12 @@ const canGenerate = computed(
 onMounted(async () => {
   await load()
   // Coming back from the photo editor after saving changes.
-  if (route.query.changed) photosChanged.value = true
+  if (route.query.changed) {
+    photosChanged.value = true
+    // Drop the flag, so refreshing the page does not show the notice again.
+    const { changed: _changed, ...query } = route.query
+    router.replace({ query })
+  }
 })
 watch(id, load)
 watch(

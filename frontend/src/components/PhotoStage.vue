@@ -263,8 +263,13 @@ onBeforeUnmount(() => {
 watch(() => props.src, load)
 watch(() => props.rotation, scheduleDraw)
 watch(() => props.redactions, scheduleDraw, { deep: true })
-// New photo, rotation or window size: start again from the fitted view.
-watch(fit, resetView)
+// New photo or rotation: start again from the fitted view.
+watch([image, () => props.rotation], resetView)
+// Window resized: keep the zoom, just keep the image within the viewport.
+watch(viewportSize, () => {
+  if (zoom.value === 1) resetView()
+  else offset.value = clampOffset(offset.value.x, offset.value.y, box.value.w, box.value.h)
+})
 
 defineExpose({ imageSize })
 </script>

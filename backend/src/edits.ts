@@ -60,45 +60,59 @@ function isWholeImage(r: EditRect) {
   return r.x < eps && r.y < eps && r.w > 1 - eps && r.h > 1 - eps
 }
 
+/** Absorbs floating point rounding of rectangles dragged to the minimum size. */
+const EPS = 1e-6
+
 /**
- * Validates edits sent by the client. Returns null when nothing would change
- * the photo, so unedited photos keep using their existing files.
+ * Validates edits. Returns null when nothing would change the photo, so
+ * unedited photos keep using their existing files.
+ *
+ * `strict` (edits sent by the client) enforces the size limits. Stored edits
+ * are read leniently: limits may change in the future, and silently dropping a
+ * stored anonymised area would put the original into a report.
  */
-export function parseEdits(input: unknown): PhotoEdits | null {
+export function parseEdits(input: unknown, strict = true): PhotoEdits | null {
   if (input === null || input === undefined) return null
   if (typeof input !== 'object') throw new Error('Nieprawidłowe edycje zdjęcia')
   const edits: PhotoEdits = {}
   const raw = input as Record<string, unknown>
   if (raw.crop !== undefined && raw.crop !== null) {
     const crop = parseRect(raw.crop)
-    if (!crop) throw new Error('Nieprawidłowe przycięcie zdjęcia')
-    if (crop.w < MIN_CROP || crop.h < MIN_CROP) {
+    if (!crop || crop.w <= 0 || crop.h <= 0) throw new Error('Nieprawidłowe przycięcie zdjęcia')
+    if (strict && (crop.w < MIN_CROP - EPS || crop.h < MIN_CROP - EPS)) {
       throw new Error('Przycięty obszar jest za mały')
     }
     if (!isWholeImage(crop)) edits.crop = crop
   }
   if (raw.redactions !== undefined && raw.redactions !== null) {
-    if (!Array.isArray(raw.redactions) || raw.redactions.length > MAX_REDACTIONS) {
+    if (!Array.isArray(raw.redactions) || (strict && raw.redactions.length > MAX_REDACTIONS)) {
       throw new Error('Nieprawidłowe obszary anonimizacji')
     }
     const redactions: EditRect[] = []
     for (const item of raw.redactions) {
       const rect = parseRect(item)
       if (!rect) throw new Error('Nieprawidłowy obszar anonimizacji')
-      if (rect.w >= MIN_REDACTION && rect.h >= MIN_REDACTION) redactions.push(rect)
+      const tooSmall = rect.w < MIN_REDACTION || rect.h < MIN_REDACTION
+      if (!strict ? rect.w > 0 && rect.h > 0 : !tooSmall) redactions.push(rect)
     }
     if (redactions.length) edits.redactions = redactions
   }
   return Object.keys(edits).length ? edits : null
 }
 
+/**
+ * Reads edits stored in the database. Throws (instead of ignoring them) when
+ * they cannot be read, so a report is never made from the unedited original.
+ */
 export function readEdits(json: string | null | undefined): PhotoEdits | null {
   if (!json) return null
+  let data: unknown
   try {
-    return parseEdits(JSON.parse(json))
+    data = JSON.parse(json)
   } catch {
-    return null
+    throw new Error('Nie udało się odczytać edycji zdjęcia (uszkodzony zapis)')
   }
+  return parseEdits(data, false)
 }
 
 /** Maps a rectangle onto the image rotated clockwise by `degrees`. */

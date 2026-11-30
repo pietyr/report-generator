@@ -162,13 +162,17 @@ function absolutePhotoPath(projectId: string, relativePath: string) {
 
 async function resolvePhotoPath(projectId: string, photo: PhotoWithAssignments) {
   const abs = absolutePhotoPath(projectId, photo.path)
+  let edits: ReturnType<typeof readEdits>
+  try {
+    edits = readEdits(photo.edits_json)
+  } catch (err) {
+    // Never fall back to the unedited (e.g. not anonymised) original.
+    throw new Error(
+      `Zdjęcie „${photo.original_name}”: ${err instanceof Error ? err.message : String(err)}. Otwórz je w edycji i zapisz ponownie.`,
+    )
+  }
   const prepared = await withImageQueue(() =>
-    preparePhotoDerivatives(
-      abs,
-      photo.original_name,
-      photo.rotation,
-      readEdits(photo.edits_json),
-    ),
+    preparePhotoDerivatives(abs, photo.original_name, photo.rotation, edits),
   )
   if (prepared.source !== abs) {
     const rel = path.relative(projectDir(projectId), prepared.source)

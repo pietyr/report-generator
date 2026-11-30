@@ -15,7 +15,7 @@ import {
 } from './types.js'
 import { extractTemplateBackground } from './template.js'
 import { generateReportsZip } from './generate.js'
-import { getJob, startGenerateJob } from './jobs.js'
+import { getJob, isGenerating, startGenerateJob } from './jobs.js'
 import { heicToJpeg, isHeic } from './heic.js'
 import { parseEdits, readEdits, rotateEdits, type PhotoEdits } from './edits.js'
 import {
@@ -776,75 +776,70 @@ app.patch<{
   let edits: PhotoEdits | null | undefined
   try {
     if (req.body.edits !== undefined) edits = parseEdits(req.body.edits)
+    if (edits === undefined && rotation !== undefined && rotation !== photo.rotation) {
+      // Rotation changed without new edits: keep them on the same part of the photo.
+      const current = readEdits(photo.edits_json)
+      if (current) edits = rotateEdits(current, rotation - photo.rotation)
+    }
   } catch (err) {
     return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) })
   }
-  if (edits === undefined && rotation !== undefined && rotation !== photo.rotation) {
-    // Rotation changed without new edits: keep them on the same part of the photo.
-    const current = readEdits(photo.edits_json)
-    if (current) edits = rotateEdits(current, rotation - photo.rotation)
-  }
   const now = new Date().toISOString()
+  const id = req.params.photoId
 
-  // Excluding a photo only hides it from reports: its type and assignments are
-  // kept, so it can be restored later without tagging it again.
-  if (category !== undefined) {
-    db.prepare(
-      `UPDATE photos SET category = ?, tagged_at = ? WHERE id = ?`,
-    ).run(category, now, req.params.photoId)
-  }
-  if (excluded !== undefined) {
-    db.prepare(`UPDATE photos SET excluded = ?, tagged_at = ? WHERE id = ?`).run(
-      excluded ? 1 : 0,
-      now,
-      req.params.photoId,
-    )
-  } else if (category !== undefined) {
-    // Setting a type without an explicit flag means the photo is used again.
-    db.prepare(`UPDATE photos SET excluded = 0 WHERE id = ?`).run(
-      req.params.photoId,
-    )
-  }
-  if (partnerIds !== undefined) {
-    db.prepare('DELETE FROM photo_partners WHERE photo_id = ?').run(
-      req.params.photoId,
-    )
-    const ins = db.prepare(
-      'INSERT INTO photo_partners (photo_id, partner_id) VALUES (?, ?)',
-    )
-    for (const pid of partnerIds) ins.run(req.params.photoId, pid)
-  }
-  if (tierIds !== undefined) {
-    db.prepare('DELETE FROM photo_tiers WHERE photo_id = ?').run(
-      req.params.photoId,
-    )
-    const ins = db.prepare(
-      'INSERT INTO photo_tiers (photo_id, tier_id) VALUES (?, ?)',
-    )
-    for (const tid of tierIds) ins.run(req.params.photoId, tid)
-  }
-  if (category !== undefined || partnerIds !== undefined || tierIds !== undefined) {
-    db.prepare(`UPDATE photos SET tagged_at = ? WHERE id = ?`).run(
-      now,
-      req.params.photoId,
-    )
-  }
+  withTransaction(() => {
+    if (category !== undefined) {
+      db.prepare(`UPDATE photos SET category = ?, tagged_at = ? WHERE id = ?`).run(category, now, id)
+    }
+    // Excluding a photo only hides it from reports: its type and assignments
+    // are kept, so it can be restored later without tagging it again.
+    if (typeof excluded === 'boolean') {
+      db.prepare(`UPDATE photos SET excluded = ?, tagged_at = ? WHERE id = ?`).run(
+        excluded ? 1 : 0,
+        now,
+        id,
+      )
+    } else if (category !== undefined) {
+      // Setting a type without an explicit flag means the photo is used again.
+      db.prepare(`UPDATE photos SET excluded = 0 WHERE id = ?`).run(id)
+    }
+    if (partnerIds !== undefined) {
+      db.prepare('DELETE FROM photo_partners WHERE photo_id = ?').run(id)
+      const ins = db.prepare('INSERT INTO photo_partners (photo_id, partner_id) VALUES (?, ?)')
+      for (const pid of partnerIds) ins.run(id, pid)
+    }
+    if (tierIds !== undefined) {
+      db.prepare('DELETE FROM photo_tiers WHERE photo_id = ?').run(id)
+      const ins = db.prepare('INSERT INTO photo_tiers (photo_id, tier_id) VALUES (?, ?)')
+      for (const tid of tierIds) ins.run(id, tid)
+    }
+    if (category !== undefined || partnerIds !== undefined || tierIds !== undefined) {
+      db.prepare(`UPDATE photos SET tagged_at = ? WHERE id = ?`).run(now, id)
+    }
+    if (rotation !== undefined) {
+      db.prepare('UPDATE photos SET rotation = ? WHERE id = ?').run(rotation, id)
+    }
+    if (edits !== undefined) {
+      db.prepare('UPDATE photos SET edits_json = ? WHERE id = ?').run(
+        edits ? JSON.stringify(edits) : null,
+        id,
+      )
+    }
+  })
 
-  if (rotation !== undefined) {
-    db.prepare('UPDATE photos SET rotation = ? WHERE id = ?').run(rotation, req.params.photoId)
-  }
-  if (edits !== undefined) {
-    db.prepare('UPDATE photos SET edits_json = ? WHERE id = ?').run(
-      edits ? JSON.stringify(edits) : null,
-      req.params.photoId,
-    )
-  }
-  if (edits !== undefined || rotation !== undefined) {
-    removeStaleEditedFiles(
-      path.join(projectDir(req.params.id), photo.path),
-      rotation ?? photo.rotation,
-      edits === undefined ? readEdits(photo.edits_json) : edits,
-    )
+  // Drop rendered files of previous edits. Skipped while reports are being
+  // generated, because the running job may still read them; leftovers are
+  // removed by the next edit of this photo.
+  if ((edits !== undefined || rotation !== undefined) && !isGenerating(req.params.id)) {
+    try {
+      removeStaleEditedFiles(
+        path.join(projectDir(req.params.id), photo.path),
+        rotation ?? photo.rotation,
+        edits === undefined ? readEdits(photo.edits_json) : edits,
+      )
+    } catch (err) {
+      req.log.warn({ err }, 'could not remove stale edited files')
+    }
   }
 
   touch(req.params.id)

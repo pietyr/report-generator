@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { api, type Category, type Photo, type Project } from '../api'
 import PhotoEditor from '../components/PhotoEditor.vue'
 import PhotoTagControls from '../components/PhotoTagControls.vue'
@@ -141,9 +141,27 @@ async function saveAndBack() {
   await router.push(backLocation())
 }
 
+const DISCARD_PROMPT = 'Porzucić niezapisane zmiany tego zdjęcia?'
+/** Set once the user has agreed to drop unsaved changes. */
+let discarding = false
+
 function cancel() {
-  if (dirty.value && !confirm('Porzucić niezapisane zmiany tego zdjęcia?')) return
+  if (dirty.value && !confirm(DISCARD_PROMPT)) return
+  discarding = true
   router.push(backLocation())
+}
+
+// Leaving by the menu or the browser's back button must not silently drop
+// unsaved changes (e.g. freshly drawn anonymised areas).
+onBeforeRouteLeave(() => {
+  if (discarding || !dirty.value) return true
+  return confirm(DISCARD_PROMPT)
+})
+
+function onBeforeUnload(e: BeforeUnloadEvent) {
+  if (!dirty.value) return
+  e.preventDefault()
+  e.returnValue = ''
 }
 
 function onKey(e: KeyboardEvent) {
@@ -163,8 +181,12 @@ function onKey(e: KeyboardEvent) {
 onMounted(() => {
   load()
   window.addEventListener('keydown', onKey)
+  window.addEventListener('beforeunload', onBeforeUnload)
 })
-onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKey)
+  window.removeEventListener('beforeunload', onBeforeUnload)
+})
 watch(id, load)
 watch(photoId, () => {
   resetForm()

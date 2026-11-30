@@ -92,7 +92,12 @@ async function skip() {
   saving.value = true
   error.value = ''
   try {
-    await api.tagPhoto(id.value, current.value.id, { excluded: true })
+    // Keep rotation and drawn edits, in case the photo is restored later.
+    await api.tagPhoto(id.value, current.value.id, {
+      excluded: true,
+      rotation: rotation.value,
+      edits: edits.value,
+    })
     await loadNext({ keepCategory: true })
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)

@@ -92,6 +92,27 @@ async function pixelate(data: Buffer, raw: RawInfo, areas: EditRect[]) {
   }
 }
 
+let tmpCounter = 0
+
+/**
+ * Writes via a temporary file renamed into place, so a half-written image is
+ * never served or put into a report (e.g. when the server stops mid-write or
+ * two requests prepare the same photo).
+ */
+async function writeAtomic(out: string, write: (tmp: string) => Promise<unknown>) {
+  const ext = path.extname(out)
+  const tmp = path.join(
+    path.dirname(out),
+    `${path.basename(out, ext)}.tmp-${process.pid}-${++tmpCounter}${ext}`,
+  )
+  try {
+    await write(tmp)
+    fs.renameSync(tmp, out)
+  } finally {
+    fs.rmSync(tmp, { force: true })
+  }
+}
+
 /**
  * Applies rotation and edits to the original. Always starts from the original
  * file, so repeated edits never degrade quality, and never modifies it.
@@ -117,8 +138,11 @@ async function renderEdited(
   if (edits.crop) {
     img = img.extract(rectToPixels(edits.crop, pixels.raw.width, pixels.raw.height))
   }
-  if (path.extname(out) === '.png') await img.png().toFile(out)
-  else await img.removeAlpha().jpeg({ quality: 92 }).toFile(out)
+  await writeAtomic(out, (tmp) =>
+    path.extname(out) === '.png'
+      ? img.png().toFile(tmp)
+      : img.removeAlpha().jpeg({ quality: 92 }).toFile(tmp),
+  )
 }
 
 function derivativePath(fullPath: string, kind: 'preview' | 'thumb' | 'edit') {
@@ -159,16 +183,18 @@ async function writeDerivative(
   quality: number,
 ) {
   if (isFresh(fullPath, outPath)) return
-  await sharp(fullPath)
-    .rotate()
-    .resize({
-      width: maxWidth,
-      height: maxWidth,
-      fit: 'inside',
-      withoutEnlargement: true,
-    })
-    .jpeg({ quality, mozjpeg: true })
-    .toFile(outPath)
+  await writeAtomic(outPath, (tmp) =>
+    sharp(fullPath)
+      .rotate()
+      .resize({
+        width: maxWidth,
+        height: maxWidth,
+        fit: 'inside',
+        withoutEnlargement: true,
+      })
+      .jpeg({ quality, mozjpeg: true })
+      .toFile(tmp),
+  )
 }
 
 /** Convert HEIC if needed, then ensure preview + thumb JPEGs exist. */
@@ -189,7 +215,9 @@ export async function preparePhotoDerivatives(
     full = rotatedPath(source, rotation)
     if (rotation !== 0 && !isFresh(source, full)) {
       // Always rotate the source, so repeated edits do not degrade image quality.
-      await sharp(source).autoOrient().rotate(rotation).png().toFile(full)
+      await writeAtomic(full, (tmp) =>
+        sharp(source).autoOrient().rotate(rotation).png().toFile(tmp),
+      )
     }
   }
   const preview = derivativePath(full, 'preview')
@@ -215,16 +243,18 @@ export async function resolveEditVariant(
     const source = await ensureJpegPath(absPath, originalName)
     const out = derivativePath(source, 'edit')
     if (!isFresh(source, out)) {
-      await sharp(source)
-        .autoOrient()
-        .resize({
-          width: EDIT_MAX_SIZE,
-          height: EDIT_MAX_SIZE,
-          fit: 'inside',
-          withoutEnlargement: true,
-        })
-        .jpeg({ quality: 88 })
-        .toFile(out)
+      await writeAtomic(out, (tmp) =>
+        sharp(source)
+          .autoOrient()
+          .resize({
+            width: EDIT_MAX_SIZE,
+            height: EDIT_MAX_SIZE,
+            fit: 'inside',
+            withoutEnlargement: true,
+          })
+          .jpeg({ quality: 88 })
+          .toFile(tmp),
+      )
     }
     return { path: out, fullPath: source }
   })
@@ -238,8 +268,26 @@ export async function resolvePhotoVariant(
   rotation = 0,
   edits: PhotoEdits | null = null,
 ): Promise<{ path: string; fullPath: string }> {
+  const heic = needsHeicConvert(absPath, originalName)
+  if (!heic) {
+    // Everything already rendered: serve it without waiting in the image queue
+    // (which may be busy with a report generation).
+    const key = editsKey(edits)
+    const ready = key && edits ? editedPath(absPath, rotation, key) : rotatedPath(absPath, rotation)
+    const target =
+      size === 'full'
+        ? ready
+        : derivativePath(ready, size === 'thumb' ? 'thumb' : 'preview')
+    if (
+      (ready === absPath || isFresh(absPath, ready)) &&
+      (size === 'full' || isFresh(ready, target))
+    ) {
+      return { path: target, fullPath: absPath }
+    }
+  }
+
   let full = absPath
-  if (rotation !== 0 || edits || needsHeicConvert(absPath, originalName)) {
+  if (rotation !== 0 || edits || heic) {
     const prepared = await withImageQueue(() =>
       preparePhotoDerivatives(absPath, originalName, rotation, edits),
     )
