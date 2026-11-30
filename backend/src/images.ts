@@ -2,6 +2,7 @@ import sharp from 'sharp'
 import fs from 'node:fs'
 import path from 'node:path'
 import { ensureJpegPath, isHeic } from './heic.js'
+import { editsKey, type EditRect, type PhotoEdits } from './edits.js'
 
 export type PhotoVariant = 'thumb' | 'preview' | 'full' | 'edit'
 
@@ -19,6 +20,45 @@ function rotatedPath(source: string, rotation: number) {
   if (rotation === 0) return source
   const base = path.basename(source, path.extname(source))
   return path.join(path.dirname(source), `${base}_rotated_${rotation}.png`)
+}
+
+/** Rotated + edited full image; the key changes whenever the edits change. */
+function editedPath(source: string, rotation: number, key: string) {
+  const base = path.basename(source, path.extname(source))
+  const ext = path.extname(source).toLowerCase() === '.png' ? '.png' : '.jpg'
+  return path.join(path.dirname(source), `${base}_r${rotation}_e${key}${ext}`)
+}
+
+function rectToPixels(r: EditRect, width: number, height: number) {
+  const left = Math.min(width - 1, Math.max(0, Math.round(r.x * width)))
+  const top = Math.min(height - 1, Math.max(0, Math.round(r.y * height)))
+  const right = Math.min(width, Math.max(left + 1, Math.round((r.x + r.w) * width)))
+  const bottom = Math.min(height, Math.max(top + 1, Math.round((r.y + r.h) * height)))
+  return { left, top, width: right - left, height: bottom - top }
+}
+
+/**
+ * Applies rotation and edits to the original. Always starts from the original
+ * file, so repeated edits never degrade quality, and never modifies it.
+ */
+async function renderEdited(
+  source: string,
+  out: string,
+  rotation: number,
+  edits: PhotoEdits,
+) {
+  const { data, info } = await sharp(source)
+    .autoOrient()
+    .rotate(rotation)
+    .raw()
+    .toBuffer({ resolveWithObject: true })
+  const raw = { width: info.width, height: info.height, channels: info.channels }
+  let img = sharp(data, { raw })
+  if (edits.crop) {
+    img = img.extract(rectToPixels(edits.crop, info.width, info.height))
+  }
+  if (path.extname(out) === '.png') await img.png().toFile(out)
+  else await img.jpeg({ quality: 92 }).toFile(out)
 }
 
 function derivativePath(fullPath: string, kind: 'preview' | 'thumb' | 'edit') {
@@ -76,12 +116,21 @@ export async function preparePhotoDerivatives(
   absPath: string,
   originalName?: string,
   rotation = 0,
+  edits: PhotoEdits | null = null,
 ): Promise<PreparedPaths> {
   const source = await ensureJpegPath(absPath, originalName)
-  const full = rotatedPath(source, rotation)
-  if (rotation !== 0 && !isFresh(source, full)) {
-    // Always rotate the source, so repeated edits do not degrade image quality.
-    await sharp(source).autoOrient().rotate(rotation).png().toFile(full)
+  const key = editsKey(edits)
+  let full: string
+  if (key && edits) {
+    full = editedPath(source, rotation, key)
+    if (!isFresh(source, full)) await renderEdited(source, full, rotation, edits)
+  } else {
+    // Unedited photos keep exactly the same files as before edits existed.
+    full = rotatedPath(source, rotation)
+    if (rotation !== 0 && !isFresh(source, full)) {
+      // Always rotate the source, so repeated edits do not degrade image quality.
+      await sharp(source).autoOrient().rotate(rotation).png().toFile(full)
+    }
   }
   const preview = derivativePath(full, 'preview')
   const thumb = derivativePath(full, 'thumb')
@@ -127,11 +176,12 @@ export async function resolvePhotoVariant(
   originalName: string | undefined,
   size: PhotoVariant,
   rotation = 0,
+  edits: PhotoEdits | null = null,
 ): Promise<{ path: string; fullPath: string }> {
   let full = absPath
-  if (rotation !== 0 || needsHeicConvert(absPath, originalName)) {
+  if (rotation !== 0 || edits || needsHeicConvert(absPath, originalName)) {
     const prepared = await withImageQueue(() =>
-      preparePhotoDerivatives(absPath, originalName, rotation),
+      preparePhotoDerivatives(absPath, originalName, rotation, edits),
     )
     full = prepared.full
     const chosen =
@@ -162,14 +212,42 @@ export async function resolvePhotoVariant(
   }
 }
 
-/** Remove the source and cached variants, including all saved orientations. */
+function listFilesWithPrefix(dir: string, prefix: string) {
+  try {
+    return fs.readdirSync(dir).filter((name) => name.startsWith(prefix))
+  } catch {
+    return []
+  }
+}
+
+/** Remove the source and all cached variants (orientations, edits, previews). */
 export function removePhotoFiles(source: string) {
-  fs.rmSync(derivativePath(source, 'edit'), { force: true })
-  for (const rotation of [0, 90, 180, 270]) {
-    const full = rotatedPath(source, rotation)
-    for (const file of [full, derivativePath(full, 'preview'), derivativePath(full, 'thumb')]) {
-      fs.rmSync(file, { force: true })
-    }
+  const dir = path.dirname(source)
+  const base = path.basename(source, path.extname(source))
+  fs.rmSync(source, { force: true })
+  for (const name of listFilesWithPrefix(dir, `${base}_`)) {
+    fs.rmSync(path.join(dir, name), { force: true })
+  }
+}
+
+/**
+ * Drop files rendered for edits that are no longer current. Only generated
+ * files are touched, never the original.
+ */
+export function removeStaleEditedFiles(
+  source: string,
+  rotation: number,
+  edits: PhotoEdits | null,
+) {
+  const dir = path.dirname(source)
+  const base = path.basename(source, path.extname(source))
+  const key = editsKey(edits)
+  const keep = key ? `${base}_r${rotation}_e${key}` : null
+  const pattern = new RegExp(`^${base}_r\\d+_e[0-9a-f]+`)
+  for (const name of listFilesWithPrefix(dir, `${base}_r`)) {
+    if (!pattern.test(name)) continue
+    if (keep && name.startsWith(keep)) continue
+    fs.rmSync(path.join(dir, name), { force: true })
   }
 }
 

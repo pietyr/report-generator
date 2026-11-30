@@ -7,6 +7,7 @@ import PptxGenJSImport from 'pptxgenjs'
 import AdmZip from 'adm-zip'
 import { db, projectDir } from './db.js'
 import { preparePhotoDerivatives, withImageQueue } from './images.js'
+import { readEdits } from './edits.js'
 import type {
   PartnerRow,
   PhotoRow,
@@ -162,7 +163,12 @@ function absolutePhotoPath(projectId: string, relativePath: string) {
 async function resolvePhotoPath(projectId: string, photo: PhotoWithAssignments) {
   const abs = absolutePhotoPath(projectId, photo.path)
   const prepared = await withImageQueue(() =>
-    preparePhotoDerivatives(abs, photo.original_name, photo.rotation),
+    preparePhotoDerivatives(
+      abs,
+      photo.original_name,
+      photo.rotation,
+      readEdits(photo.edits_json),
+    ),
   )
   if (prepared.source !== abs) {
     const rel = path.relative(projectDir(projectId), prepared.source)

@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { api, type Category, type Photo, type Project } from '../api'
+import { photoVersion } from '../photoEdits'
 
 const props = defineProps<{
   project: Project
@@ -125,7 +126,7 @@ async function remove(photo: Photo) {
       <article v-for="photo in photos" :id="`photo-${photo.id}`" :key="photo.id" class="thumb"
         :class="{ done: photo.category !== null, skipped: photo.excluded === 1, focused: photo.id === focusId }">
         <button type="button" class="thumb-open" :disabled="blocked" :aria-label="`Edytuj: ${photo.original_name}`" @click="edit(photo)">
-          <img :src="`${api.photoUrl(project.id, photo.id, 'thumb', photo.rotation)}&t=${cacheKey || 0}`"
+          <img :src="`${api.photoUrl(project.id, photo.id, 'thumb', photoVersion(photo))}&t=${cacheKey || 0}`"
             :alt="photo.original_name" loading="lazy" decoding="async" />
         </button>
         <div class="meta stack">

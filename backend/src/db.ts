@@ -73,6 +73,10 @@ const photoColumns = db.prepare('PRAGMA table_info(photos)').all() as { name: st
 if (!photoColumns.some((column) => column.name === 'rotation')) {
   db.exec('ALTER TABLE photos ADD COLUMN rotation INTEGER NOT NULL DEFAULT 0')
 }
+// Non-destructive edits (crop, …) as JSON; NULL = photo used as is.
+if (!photoColumns.some((column) => column.name === 'edits_json')) {
+  db.exec('ALTER TABLE photos ADD COLUMN edits_json TEXT')
+}
 
 export function projectDir(projectId: string) {
   const dir = path.join(UPLOADS_DIR, projectId)

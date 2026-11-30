@@ -2,8 +2,9 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, type Category, type Photo, type Project } from '../api'
-import PhotoStage from '../components/PhotoStage.vue'
+import PhotoEditor from '../components/PhotoEditor.vue'
 import PhotoTagControls from '../components/PhotoTagControls.vue'
+import { editsEqual, photoEdits, type PhotoEdits } from '../photoEdits'
 
 /**
  * Full-page editor for a single photo (same layout as tagging). The arrows walk
@@ -30,6 +31,7 @@ const excluded = ref(false)
 const partnerIds = ref<string[]>([])
 const tierIds = ref<string[]>([])
 const rotation = ref(0)
+const edits = ref<PhotoEdits | null>(null)
 
 const index = computed(() => photos.value.findIndex((p) => p.id === photoId.value))
 const photo = computed(() => photos.value[index.value] ?? null)
@@ -50,6 +52,7 @@ const dirty = computed(() => {
     category.value !== p.category ||
     excluded.value !== (p.excluded === 1) ||
     rotation.value !== p.rotation ||
+    !editsEqual(edits.value, photoEdits(p)) ||
     !sameSet(partnerIds.value, p.partnerIds) ||
     !sameSet(tierIds.value, p.tierIds)
   )
@@ -64,6 +67,7 @@ function resetForm() {
   partnerIds.value = [...p.partnerIds]
   tierIds.value = [...p.tierIds]
   rotation.value = p.rotation
+  edits.value = photoEdits(p)
 }
 
 async function load() {
@@ -99,6 +103,7 @@ async function save(): Promise<boolean> {
       partnerIds: partnerIds.value,
       tierIds: tierIds.value,
       rotation: rotation.value,
+      edits: edits.value,
     })
     photos.value = photos.value.map((x) => (x.id === updated.id ? updated : x))
     savedAny.value = true
@@ -188,15 +193,14 @@ watch(photoId, () => {
     </div>
 
     <div class="edit-layout">
-      <div class="viewer card stack">
-        <div class="viewer-head">
-          <p class="filename">{{ photo.original_name }}</p>
-          <div class="row tools" aria-label="Obracanie zdjęcia">
-            <button type="button" class="btn secondary" title="Obróć w lewo" @click="rotation = (rotation + 270) % 360">↶</button>
-            <button type="button" class="btn secondary" title="Obróć w prawo" @click="rotation = (rotation + 90) % 360">↷</button>
-          </div>
-        </div>
-        <PhotoStage :src="editSrc" :rotation="rotation" />
+      <div class="viewer card">
+        <PhotoEditor
+          v-model:rotation="rotation"
+          v-model:edits="edits"
+          :src="editSrc"
+          :filename="photo.original_name"
+          :disabled="saving"
+        />
       </div>
 
       <aside class="controls stack">
@@ -263,26 +267,6 @@ watch(photoId, () => {
 }
 .viewer {
   padding: 0.75rem;
-  gap: 0.5rem;
-}
-.viewer-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 0.75rem;
-  flex-wrap: wrap;
-}
-.filename {
-  margin: 0;
-  color: var(--muted);
-  font-size: 0.9rem;
-  word-break: break-all;
-}
-.tools {
-  gap: 0.35rem;
-}
-.tools .btn {
-  padding: 0.35rem 0.65rem;
 }
 .controls {
   position: sticky;

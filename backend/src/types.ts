@@ -59,6 +59,8 @@ export type PhotoRow = {
   category: number | null
   excluded: number
   rotation: number
+  /** See PhotoEdits in edits.ts; NULL when the photo is used as is. */
+  edits_json: string | null
   tagged_at: string | null
   created_at: string
 }

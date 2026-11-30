@@ -230,6 +230,11 @@ defineExpose({ imageSize })
       <slot name="overlay" />
     </div>
 
+    <!-- Hints pinned to the viewport (not zoomed); clicks pass through them. -->
+    <div v-if="$slots.hud" class="hud">
+      <slot name="hud" />
+    </div>
+
     <div
       v-if="image"
       class="zoom-bar"
@@ -279,6 +284,15 @@ defineExpose({ imageSize })
   display: block;
   width: 100%;
   height: 100%;
+}
+.hud {
+  position: absolute;
+  top: 0.6rem;
+  left: 0.6rem;
+  right: 0.6rem;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
 }
 .zoom-bar {
   position: absolute;

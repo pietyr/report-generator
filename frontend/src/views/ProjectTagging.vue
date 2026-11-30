@@ -2,8 +2,9 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, type Category, type Photo, type Project } from '../api'
-import PhotoStage from '../components/PhotoStage.vue'
+import PhotoEditor from '../components/PhotoEditor.vue'
 import PhotoTagControls from '../components/PhotoTagControls.vue'
+import { photoEdits, type PhotoEdits } from '../photoEdits'
 
 const route = useRoute()
 const router = useRouter()
@@ -22,6 +23,7 @@ const category = ref<number | null>(null)
 const partnerIds = ref<string[]>([])
 const tierIds = ref<string[]>([])
 const rotation = ref(0)
+const edits = ref<PhotoEdits | null>(null)
 
 const editSrc = computed(() =>
   current.value ? api.photoUrl(id.value, current.value.id, 'edit') : '',
@@ -57,6 +59,7 @@ async function loadNext(opts: { keepCategory?: boolean } = {}) {
   partnerIds.value = []
   tierIds.value = []
   rotation.value = res.next?.rotation ?? 0
+  edits.value = photoEdits(res.next)
   preload(res.upcomingId)
 }
 
@@ -74,6 +77,7 @@ async function saveAndNext() {
       partnerIds: partnerIds.value,
       tierIds: tierIds.value,
       rotation: rotation.value,
+      edits: edits.value,
     })
     await loadNext({ keepCategory: true })
   } catch (e) {
@@ -123,15 +127,14 @@ watch(id, async () => {
     </div>
 
     <div v-if="current" class="tag-layout">
-      <div class="viewer card stack">
-        <div class="viewer-head">
-          <p class="filename">{{ current.original_name }}</p>
-          <div class="row tools" aria-label="Obracanie zdjęcia">
-            <button type="button" class="btn secondary" title="Obróć w lewo" @click="rotation = (rotation + 270) % 360">↶</button>
-            <button type="button" class="btn secondary" title="Obróć w prawo" @click="rotation = (rotation + 90) % 360">↷</button>
-          </div>
-        </div>
-        <PhotoStage :src="editSrc" :rotation="rotation" />
+      <div class="viewer card">
+        <PhotoEditor
+          v-model:rotation="rotation"
+          v-model:edits="edits"
+          :src="editSrc"
+          :filename="current.original_name"
+          :disabled="saving"
+        />
       </div>
 
       <aside class="controls stack">
@@ -193,26 +196,6 @@ watch(id, async () => {
 }
 .viewer {
   padding: 0.75rem;
-  gap: 0.5rem;
-}
-.viewer-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 0.75rem;
-  flex-wrap: wrap;
-}
-.filename {
-  margin: 0;
-  color: var(--muted);
-  font-size: 0.9rem;
-  word-break: break-all;
-}
-.tools {
-  gap: 0.35rem;
-}
-.tools .btn {
-  padding: 0.35rem 0.65rem;
 }
 .controls {
   position: sticky;

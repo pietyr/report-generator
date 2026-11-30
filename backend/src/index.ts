@@ -7,16 +7,23 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import { db, DATA_DIR, projectDir, UPLOADS_DIR, withTransaction } from './db.js'
-import { defaultStats, PHOTO_CATEGORIES, type StatsContent } from './types.js'
+import {
+  defaultStats,
+  PHOTO_CATEGORIES,
+  type PhotoRow,
+  type StatsContent,
+} from './types.js'
 import { extractTemplateBackground } from './template.js'
 import { generateReportsZip } from './generate.js'
 import { getJob, startGenerateJob } from './jobs.js'
 import { heicToJpeg, isHeic } from './heic.js'
+import { parseEdits, readEdits, rotateEdits, type PhotoEdits } from './edits.js'
 import {
   preparePhotoDerivatives,
   resolveEditVariant,
   resolvePhotoVariant,
   removePhotoFiles,
+  removeStaleEditedFiles,
   withImageQueue,
   type PhotoVariant,
 } from './images.js'
@@ -631,8 +638,14 @@ app.post<{ Params: { id: string } }>(
       return reply.code(404).send({ error: 'Nie znaleziono' })
     }
     const photos = db
-      .prepare('SELECT id, path, original_name, rotation FROM photos WHERE project_id = ?')
-      .all(req.params.id) as { id: string; path: string; original_name: string; rotation: number }[]
+      .prepare('SELECT id, path, original_name, rotation, edits_json FROM photos WHERE project_id = ?')
+      .all(req.params.id) as {
+      id: string
+      path: string
+      original_name: string
+      rotation: number
+      edits_json: string | null
+    }[]
 
     let done = 0
     const errors: string[] = []
@@ -643,7 +656,12 @@ app.post<{ Params: { id: string } }>(
           if (!fs.existsSync(abs)) {
             throw new Error('Brak pliku na dysku')
           }
-          const prepared = await preparePhotoDerivatives(abs, photo.original_name, photo.rotation)
+          const prepared = await preparePhotoDerivatives(
+            abs,
+            photo.original_name,
+            photo.rotation,
+            readEdits(photo.edits_json),
+          )
           const relative = path.relative(projectDir(req.params.id), prepared.source)
           if (relative !== photo.path) {
             db.prepare('UPDATE photos SET path = ? WHERE id = ?').run(
@@ -671,7 +689,13 @@ app.get<{
   const photo = db
     .prepare('SELECT * FROM photos WHERE id = ? AND project_id = ?')
     .get(req.params.photoId, req.params.id) as
-    | { id: string; path: string; original_name: string; rotation: number }
+    | {
+        id: string
+        path: string
+        original_name: string
+        rotation: number
+        edits_json: string | null
+      }
     | undefined
   if (!photo) return reply.code(404).send({ error: 'Nie znaleziono' })
   const abs = path.join(projectDir(req.params.id), photo.path)
@@ -685,7 +709,13 @@ app.get<{
     const resolved =
       size === 'edit'
         ? await resolveEditVariant(abs, photo.original_name)
-        : await resolvePhotoVariant(abs, photo.original_name, size, photo.rotation)
+        : await resolvePhotoVariant(
+            abs,
+            photo.original_name,
+            size,
+            photo.rotation,
+            readEdits(photo.edits_json),
+          )
     if (resolved.fullPath !== abs) {
       const jpegRel = path.relative(
         projectDir(req.params.id),
@@ -730,16 +760,29 @@ app.patch<{
     partnerIds?: string[]
     tierIds?: string[]
     rotation?: number
+    /** Edits relative to the (new) rotation; null removes all edits. */
+    edits?: unknown
   }
 }>('/api/projects/:id/photos/:photoId', async (req, reply) => {
   const photo = db
     .prepare('SELECT * FROM photos WHERE id = ? AND project_id = ?')
-    .get(req.params.photoId, req.params.id)
+    .get(req.params.photoId, req.params.id) as PhotoRow | undefined
   if (!photo) return reply.code(404).send({ error: 'Nie znaleziono' })
 
   const { category, excluded, partnerIds, tierIds, rotation } = req.body
   if (rotation !== undefined && ![0, 90, 180, 270].includes(rotation)) {
     return reply.code(400).send({ error: 'Obrót musi wynosić 0°, 90°, 180° lub 270°.' })
+  }
+  let edits: PhotoEdits | null | undefined
+  try {
+    if (req.body.edits !== undefined) edits = parseEdits(req.body.edits)
+  } catch (err) {
+    return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) })
+  }
+  if (edits === undefined && rotation !== undefined && rotation !== photo.rotation) {
+    // Rotation changed without new edits: keep them on the same part of the photo.
+    const current = readEdits(photo.edits_json)
+    if (current) edits = rotateEdits(current, rotation - photo.rotation)
   }
   const now = new Date().toISOString()
 
@@ -789,6 +832,19 @@ app.patch<{
 
   if (rotation !== undefined) {
     db.prepare('UPDATE photos SET rotation = ? WHERE id = ?').run(rotation, req.params.photoId)
+  }
+  if (edits !== undefined) {
+    db.prepare('UPDATE photos SET edits_json = ? WHERE id = ?').run(
+      edits ? JSON.stringify(edits) : null,
+      req.params.photoId,
+    )
+  }
+  if (edits !== undefined || rotation !== undefined) {
+    removeStaleEditedFiles(
+      path.join(projectDir(req.params.id), photo.path),
+      rotation ?? photo.rotation,
+      edits === undefined ? readEdits(photo.edits_json) : edits,
+    )
   }
 
   touch(req.params.id)

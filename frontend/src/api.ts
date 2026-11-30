@@ -1,3 +1,5 @@
+import type { PhotoEdits } from './photoEdits'
+
 export type StatsLine = { text: string; type: 'plain' | 'bullet' }
 export type StatsContent = { title: string; lines: StatsLine[] }
 
@@ -39,6 +41,8 @@ export type Photo = {
   category: number | null
   excluded: number
   rotation: number
+  /** JSON of PhotoEdits (see photoEdits.ts); null when the photo is used as is. */
+  edits_json: string | null
   tagged_at: string | null
   partnerIds: string[]
   tierIds: string[]
@@ -174,6 +178,8 @@ export const api = {
       partnerIds?: string[]
       tierIds?: string[]
       rotation?: number
+      /** Relative to `rotation` (when sent); null removes all edits. */
+      edits?: PhotoEdits | null
     },
   ) =>
     request<Photo>(`/api/projects/${id}/photos/${photoId}`, {
@@ -195,8 +201,9 @@ export const api = {
     photoId: string,
     /** 'edit' = working copy for the editor: without the user's rotation and edits. */
     size: 'thumb' | 'preview' | 'full' | 'edit' = 'preview',
-    rotation = 0,
-  ) => `/api/projects/${projectId}/photos/${photoId}/file?size=${size}&rotation=${rotation}`,
+    /** Cache buster: see photoVersion() in photoEdits.ts. */
+    version: string | number = 0,
+  ) => `/api/projects/${projectId}/photos/${photoId}/file?size=${size}&v=${version}`,
   preparePhotos: (id: string) =>
     request<{ total: number; done: number; errors: string[] }>(
       `/api/projects/${id}/photos/prepare`,
