@@ -21,6 +21,14 @@ export function getJob(jobId: string) {
   return jobs.get(jobId)
 }
 
+/** Whether reports of this project are being generated right now. */
+export function isGenerating(projectId: string) {
+  for (const job of jobs.values()) {
+    if (job.projectId === projectId && job.status === 'running') return true
+  }
+  return false
+}
+
 export function startGenerateJob(
   projectId: string,
   selectedRecipientIds?: string[],

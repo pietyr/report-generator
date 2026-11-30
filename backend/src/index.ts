@@ -7,15 +7,23 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import { db, DATA_DIR, projectDir, UPLOADS_DIR, withTransaction } from './db.js'
-import { defaultStats, PHOTO_CATEGORIES, type StatsContent } from './types.js'
+import {
+  defaultStats,
+  PHOTO_CATEGORIES,
+  type PhotoRow,
+  type StatsContent,
+} from './types.js'
 import { extractTemplateBackground } from './template.js'
 import { generateReportsZip } from './generate.js'
-import { getJob, startGenerateJob } from './jobs.js'
+import { getJob, isGenerating, startGenerateJob } from './jobs.js'
 import { heicToJpeg, isHeic } from './heic.js'
+import { parseEdits, readEdits, rotateEdits, type PhotoEdits } from './edits.js'
 import {
   preparePhotoDerivatives,
+  resolveEditVariant,
   resolvePhotoVariant,
   removePhotoFiles,
+  removeStaleEditedFiles,
   withImageQueue,
   type PhotoVariant,
 } from './images.js'
@@ -630,8 +638,14 @@ app.post<{ Params: { id: string } }>(
       return reply.code(404).send({ error: 'Nie znaleziono' })
     }
     const photos = db
-      .prepare('SELECT id, path, original_name, rotation FROM photos WHERE project_id = ?')
-      .all(req.params.id) as { id: string; path: string; original_name: string; rotation: number }[]
+      .prepare('SELECT id, path, original_name, rotation, edits_json FROM photos WHERE project_id = ?')
+      .all(req.params.id) as {
+      id: string
+      path: string
+      original_name: string
+      rotation: number
+      edits_json: string | null
+    }[]
 
     let done = 0
     const errors: string[] = []
@@ -642,7 +656,12 @@ app.post<{ Params: { id: string } }>(
           if (!fs.existsSync(abs)) {
             throw new Error('Brak pliku na dysku')
           }
-          const prepared = await preparePhotoDerivatives(abs, photo.original_name, photo.rotation)
+          const prepared = await preparePhotoDerivatives(
+            abs,
+            photo.original_name,
+            photo.rotation,
+            readEdits(photo.edits_json),
+          )
           const relative = path.relative(projectDir(req.params.id), prepared.source)
           if (relative !== photo.path) {
             db.prepare('UPDATE photos SET path = ? WHERE id = ?').run(
@@ -670,7 +689,13 @@ app.get<{
   const photo = db
     .prepare('SELECT * FROM photos WHERE id = ? AND project_id = ?')
     .get(req.params.photoId, req.params.id) as
-    | { id: string; path: string; original_name: string; rotation: number }
+    | {
+        id: string
+        path: string
+        original_name: string
+        rotation: number
+        edits_json: string | null
+      }
     | undefined
   if (!photo) return reply.code(404).send({ error: 'Nie znaleziono' })
   const abs = path.join(projectDir(req.params.id), photo.path)
@@ -678,10 +703,19 @@ app.get<{
 
   const raw = (req.query.size || 'preview').toLowerCase()
   const size: PhotoVariant =
-    raw === 'thumb' || raw === 'full' ? raw : 'preview'
+    raw === 'thumb' || raw === 'full' || raw === 'edit' ? raw : 'preview'
 
   try {
-    const resolved = await resolvePhotoVariant(abs, photo.original_name, size, photo.rotation)
+    const resolved =
+      size === 'edit'
+        ? await resolveEditVariant(abs, photo.original_name)
+        : await resolvePhotoVariant(
+            abs,
+            photo.original_name,
+            size,
+            photo.rotation,
+            readEdits(photo.edits_json),
+          )
     if (resolved.fullPath !== abs) {
       const jpegRel = path.relative(
         projectDir(req.params.id),
@@ -726,68 +760,86 @@ app.patch<{
     partnerIds?: string[]
     tierIds?: string[]
     rotation?: number
+    /** Edits relative to the (new) rotation; null removes all edits. */
+    edits?: unknown
   }
 }>('/api/projects/:id/photos/:photoId', async (req, reply) => {
   const photo = db
     .prepare('SELECT * FROM photos WHERE id = ? AND project_id = ?')
-    .get(req.params.photoId, req.params.id)
+    .get(req.params.photoId, req.params.id) as PhotoRow | undefined
   if (!photo) return reply.code(404).send({ error: 'Nie znaleziono' })
 
   const { category, excluded, partnerIds, tierIds, rotation } = req.body
   if (rotation !== undefined && ![0, 90, 180, 270].includes(rotation)) {
     return reply.code(400).send({ error: 'Obrót musi wynosić 0°, 90°, 180° lub 270°.' })
   }
-  const now = new Date().toISOString()
-
-  if (excluded === true) {
-    db.prepare(
-      `UPDATE photos SET excluded = 1, category = NULL, tagged_at = ? WHERE id = ?`,
-    ).run(now, req.params.photoId)
-    db.prepare('DELETE FROM photo_partners WHERE photo_id = ?').run(
-      req.params.photoId,
-    )
-    db.prepare('DELETE FROM photo_tiers WHERE photo_id = ?').run(
-      req.params.photoId,
-    )
-  } else {
-    if (category !== undefined) {
-      db.prepare(
-        `UPDATE photos SET category = ?, excluded = 0, tagged_at = ? WHERE id = ?`,
-      ).run(category, now, req.params.photoId)
+  let edits: PhotoEdits | null | undefined
+  try {
+    if (req.body.edits !== undefined) edits = parseEdits(req.body.edits)
+    if (edits === undefined && rotation !== undefined && rotation !== photo.rotation) {
+      // Rotation changed without new edits: keep them on the same part of the photo.
+      const current = readEdits(photo.edits_json)
+      if (current) edits = rotateEdits(current, rotation - photo.rotation)
     }
-    if (excluded === false) {
-      db.prepare(`UPDATE photos SET excluded = 0 WHERE id = ?`).run(
-        req.params.photoId,
+  } catch (err) {
+    return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) })
+  }
+  const now = new Date().toISOString()
+  const id = req.params.photoId
+
+  withTransaction(() => {
+    if (category !== undefined) {
+      db.prepare(`UPDATE photos SET category = ?, tagged_at = ? WHERE id = ?`).run(category, now, id)
+    }
+    // Excluding a photo only hides it from reports: its type and assignments
+    // are kept, so it can be restored later without tagging it again.
+    if (typeof excluded === 'boolean') {
+      db.prepare(`UPDATE photos SET excluded = ?, tagged_at = ? WHERE id = ?`).run(
+        excluded ? 1 : 0,
+        now,
+        id,
       )
+    } else if (category !== undefined) {
+      // Setting a type without an explicit flag means the photo is used again.
+      db.prepare(`UPDATE photos SET excluded = 0 WHERE id = ?`).run(id)
     }
     if (partnerIds !== undefined) {
-      db.prepare('DELETE FROM photo_partners WHERE photo_id = ?').run(
-        req.params.photoId,
-      )
-      const ins = db.prepare(
-        'INSERT INTO photo_partners (photo_id, partner_id) VALUES (?, ?)',
-      )
-      for (const pid of partnerIds) ins.run(req.params.photoId, pid)
+      db.prepare('DELETE FROM photo_partners WHERE photo_id = ?').run(id)
+      const ins = db.prepare('INSERT INTO photo_partners (photo_id, partner_id) VALUES (?, ?)')
+      for (const pid of partnerIds) ins.run(id, pid)
     }
     if (tierIds !== undefined) {
-      db.prepare('DELETE FROM photo_tiers WHERE photo_id = ?').run(
-        req.params.photoId,
-      )
-      const ins = db.prepare(
-        'INSERT INTO photo_tiers (photo_id, tier_id) VALUES (?, ?)',
-      )
-      for (const tid of tierIds) ins.run(req.params.photoId, tid)
+      db.prepare('DELETE FROM photo_tiers WHERE photo_id = ?').run(id)
+      const ins = db.prepare('INSERT INTO photo_tiers (photo_id, tier_id) VALUES (?, ?)')
+      for (const tid of tierIds) ins.run(id, tid)
     }
     if (category !== undefined || partnerIds !== undefined || tierIds !== undefined) {
-      db.prepare(`UPDATE photos SET tagged_at = ? WHERE id = ?`).run(
-        now,
-        req.params.photoId,
+      db.prepare(`UPDATE photos SET tagged_at = ? WHERE id = ?`).run(now, id)
+    }
+    if (rotation !== undefined) {
+      db.prepare('UPDATE photos SET rotation = ? WHERE id = ?').run(rotation, id)
+    }
+    if (edits !== undefined) {
+      db.prepare('UPDATE photos SET edits_json = ? WHERE id = ?').run(
+        edits ? JSON.stringify(edits) : null,
+        id,
       )
     }
-  }
+  })
 
-  if (rotation !== undefined) {
-    db.prepare('UPDATE photos SET rotation = ? WHERE id = ?').run(rotation, req.params.photoId)
+  // Drop rendered files of previous edits. Skipped while reports are being
+  // generated, because the running job may still read them; leftovers are
+  // removed by the next edit of this photo.
+  if ((edits !== undefined || rotation !== undefined) && !isGenerating(req.params.id)) {
+    try {
+      removeStaleEditedFiles(
+        path.join(projectDir(req.params.id), photo.path),
+        rotation ?? photo.rotation,
+        edits === undefined ? readEdits(photo.edits_json) : edits,
+      )
+    } catch (err) {
+      req.log.warn({ err }, 'could not remove stale edited files')
+    }
   }
 
   touch(req.params.id)
@@ -856,6 +908,8 @@ app.get<{ Params: { id: string } }>(
             tierIds: [],
           }
         : null,
+      // Lets the client preload the following photo while the current one is tagged.
+      upcomingId: untagged[1]?.id ?? null,
     }
   },
 )
