@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { imageSize } from 'image-size'
@@ -8,6 +9,7 @@ import AdmZip from 'adm-zip'
 import { db, projectDir } from './db.js'
 import { preparePhotoDerivatives, withImageQueue } from './images.js'
 import { readEdits } from './edits.js'
+import { compressReportImage, pdfExportFilter, type ReportCompression } from './reportCompression.js'
 import type {
   PartnerRow,
   PhotoRow,
@@ -18,6 +20,8 @@ import type {
 
 const SLIDE_W = 13.333
 const SLIDE_H = 7.5
+const SLIDE_SIZE = { width: SLIDE_W, height: SLIDE_H }
+const generatingProjects = new Set<string>()
 
 type PptxPres = {
   defineLayout: (l: { name: string; width: number; height: number }) => void
@@ -25,7 +29,7 @@ type PptxPres = {
   author: string
   title: string
   addSlide: () => PptxSlide
-  writeFile: (opts: { fileName: string }) => Promise<string>
+  stream: (opts: { compression: boolean }) => Promise<Buffer>
 }
 type PptxSlide = {
   background?: { color: string }
@@ -194,7 +198,7 @@ function containBox(
 }
 
 /** Photo slides: explicit white background (as in PowerPoint), never template bg. */
-async function addImageSlide(
+function addImageSlide(
   pptx: PptxPres,
   opts: { imagePath: string; cover: boolean },
 ) {
@@ -331,6 +335,7 @@ async function buildPartnerPptx(opts: {
   /** Collective (tier) report only: partners of that tier, in report order. */
   tierPartners?: PartnerRow[]
   photos: PhotoWithAssignments[]
+  photoPath: (photo: PhotoWithAssignments) => Promise<string>
   backgroundPath: string | null
   stats: StatsContent
   outPath: string
@@ -361,8 +366,8 @@ async function buildPartnerPptx(opts: {
   const all = [...sorted, ...partnerBlocks]
 
   for (const photo of all.filter((p) => p.category === 1)) {
-    await addImageSlide(pptx, {
-      imagePath: await resolvePhotoPath(opts.project.id, photo),
+    addImageSlide(pptx, {
+      imagePath: await opts.photoPath(photo),
       cover: true,
     })
   }
@@ -371,20 +376,21 @@ async function buildPartnerPptx(opts: {
   addStatsSlide(pptx, opts.backgroundPath, opts.stats)
 
   for (const photo of all.filter((p) => p.category !== 1 && p.category !== 15)) {
-    await addImageSlide(pptx, {
-      imagePath: await resolvePhotoPath(opts.project.id, photo),
+    addImageSlide(pptx, {
+      imagePath: await opts.photoPath(photo),
       cover: false,
     })
   }
 
   for (const photo of all.filter((p) => p.category === 15)) {
-    await addImageSlide(pptx, {
-      imagePath: await resolvePhotoPath(opts.project.id, photo),
+    addImageSlide(pptx, {
+      imagePath: await opts.photoPath(photo),
       cover: true,
     })
   }
 
-  await pptx.writeFile({ fileName: opts.outPath })
+  // PptxGenJS 3.12 applies ZIP compression through its stream export in Node.
+  await fs.promises.writeFile(opts.outPath, await pptx.stream({ compression: true }))
 }
 
 function findSoffice(): string {
@@ -399,7 +405,11 @@ function findSoffice(): string {
   return 'soffice'
 }
 
-function convertPptxToPdf(pptxPath: string, outDir: string): Promise<string> {
+function convertPptxToPdf(
+  pptxPath: string,
+  outDir: string,
+  compression: ReportCompression,
+): Promise<string> {
   return new Promise((resolve, reject) => {
     const soffice = findSoffice()
     const profile = path.join('/tmp', `lo_profile_${randomUUID()}`)
@@ -410,7 +420,7 @@ function convertPptxToPdf(pptxPath: string, outDir: string): Promise<string> {
       '--norestore',
       `-env:UserInstallation=file://${profile}`,
       '--convert-to',
-      'pdf:impress_pdf_Export',
+      pdfExportFilter(compression),
       '--outdir',
       outDir,
       pptxPath,
@@ -456,8 +466,31 @@ function safeFileName(name: string) {
   return name.replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').trim() || 'partner'
 }
 
+export function isGenerating(projectId: string) {
+  return generatingProjects.has(projectId)
+}
+
 export async function generateReportsZip(
   projectId: string,
+  onProgress?: (p: GenerateProgress) => void,
+  selectedRecipientIds?: string[],
+  compression: ReportCompression = 'full',
+): Promise<string> {
+  if (isGenerating(projectId)) throw new Error('Raporty dla tego projektu są już generowane')
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'report-images-'))
+  generatingProjects.add(projectId)
+  try {
+    return await buildReportsZip(projectId, cacheDir, compression, onProgress, selectedRecipientIds)
+  } finally {
+    generatingProjects.delete(projectId)
+    fs.rmSync(cacheDir, { recursive: true, force: true })
+  }
+}
+
+async function buildReportsZip(
+  projectId: string,
+  cacheDir: string,
+  compression: ReportCompression,
   onProgress?: (p: GenerateProgress) => void,
   selectedRecipientIds?: string[],
 ): Promise<string> {
@@ -506,7 +539,19 @@ export async function generateReportsZip(
   }
 
   const stats = JSON.parse(project.stats_json) as StatsContent
-  const backgroundPath = project.background_path
+  let backgroundPath = project.background_path
+  const photoPaths = new Map<string, string>()
+  const photoPath = async (photo: PhotoWithAssignments) => {
+    const cached = photoPaths.get(photo.id)
+    if (cached) return cached
+    const prepared = await resolvePhotoPath(projectId, photo)
+    const coverGraphic = (photo.category === 1 || photo.category === 15) && /\.png$/i.test(photo.original_name)
+    const file = await withImageQueue(() =>
+      compressReportImage(prepared, cacheDir, compression, SLIDE_SIZE, coverGraphic),
+    )
+    photoPaths.set(photo.id, file)
+    return file
+  }
 
   const outRoot = path.join(projectDir(projectId), 'output')
   fs.rmSync(outRoot, { recursive: true, force: true })
@@ -524,6 +569,13 @@ export async function generateReportsZip(
 
   report('start', `Start generowania ${recipients.length} raportów…`)
 
+  if (backgroundPath && /\.(jpe?g|png)$/i.test(backgroundPath) && fs.existsSync(backgroundPath)) {
+    const source = backgroundPath
+    backgroundPath = await withImageQueue(() =>
+      compressReportImage(source, cacheDir, compression, SLIDE_SIZE, true),
+    )
+  }
+
   for (const recipient of recipients) {
     const base = safeFileName(recipient.name)
     const pptxPath = path.join(outRoot, `${base}.pptx`)
@@ -539,6 +591,7 @@ export async function generateReportsZip(
             .sort((a, b) => naturalCompare(a.name, b.name))
         : undefined,
       photos,
+      photoPath,
       backgroundPath,
       stats,
       outPath: pptxPath,
@@ -549,7 +602,7 @@ export async function generateReportsZip(
 
     report('pdf', `PDF: ${recipient.name}`)
     try {
-      const pdfPath = await convertPptxToPdf(pptxPath, outRoot)
+      const pdfPath = await convertPptxToPdf(pptxPath, outRoot, compression)
       zip.addLocalFile(pdfPath)
     } catch (err) {
       errors.push(

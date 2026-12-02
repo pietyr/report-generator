@@ -14,8 +14,9 @@ import {
   type StatsContent,
 } from './types.js'
 import { extractTemplateBackground } from './template.js'
-import { generateReportsZip } from './generate.js'
-import { getJob, isGenerating, startGenerateJob } from './jobs.js'
+import { generateReportsZip, isGenerating } from './generate.js'
+import { getJob, startGenerateJob } from './jobs.js'
+import { isReportCompression } from './reportCompression.js'
 import { heicToJpeg, isHeic } from './heic.js'
 import { parseEdits, readEdits, rotateEdits, type PhotoEdits } from './edits.js'
 import {
@@ -955,7 +956,7 @@ app.get<{ Params: { id: string } }>(
 
 app.post<{
   Params: { id: string }
-  Body: { recipientIds?: string[] }
+  Body: { recipientIds?: string[]; compression?: unknown }
 }>(
   '/api/projects/:id/generate/start',
   async (req, reply) => {
@@ -972,7 +973,14 @@ app.post<{
         .code(400)
         .send({ error: 'Wybierz co najmniej jeden raport do wygenerowania' })
     }
-    const job = startGenerateJob(req.params.id, [...new Set(recipientIds)])
+    const compression = req.body?.compression
+    if (compression !== undefined && !isReportCompression(compression)) {
+      return reply.code(400).send({ error: 'Nieprawidłowy poziom kompresji raportów' })
+    }
+    if (isGenerating(req.params.id)) {
+      return reply.code(409).send({ error: 'Raporty dla tego projektu są już generowane' })
+    }
+    const job = startGenerateJob(req.params.id, [...new Set(recipientIds)], compression)
     return {
       jobId: job.id,
       status: job.status,
@@ -1022,14 +1030,21 @@ app.get<{ Params: { id: string; jobId: string } }>(
 )
 
 /** Legacy sync endpoint (kept for compatibility). Prefer /generate/start. */
-app.post<{ Params: { id: string } }>(
+app.post<{ Params: { id: string }; Body: { compression?: unknown } }>(
   '/api/projects/:id/generate',
   async (req, reply) => {
     if (!db.prepare('SELECT id FROM projects WHERE id = ?').get(req.params.id)) {
       return reply.code(404).send({ error: 'Nie znaleziono' })
     }
+    const compression = req.body?.compression
+    if (compression !== undefined && !isReportCompression(compression)) {
+      return reply.code(400).send({ error: 'Nieprawidłowy poziom kompresji raportów' })
+    }
+    if (isGenerating(req.params.id)) {
+      return reply.code(409).send({ error: 'Raporty dla tego projektu są już generowane' })
+    }
     try {
-      const zipPath = await generateReportsZip(req.params.id)
+      const zipPath = await generateReportsZip(req.params.id, undefined, undefined, compression)
       const buf = fs.readFileSync(zipPath)
       reply
         .header('Content-Type', 'application/zip')

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { api, type Photo, type Project } from '../api'
+import { api, type Photo, type Project, type ReportCompression } from '../api'
 import PhotoGallery from '../components/PhotoGallery.vue'
 
 const route = useRoute()
@@ -41,6 +41,13 @@ const reportOptions = computed(() => [
 const reportOptionIds = computed(() => reportOptions.value.map((option) => option.id))
 const selectedReportIds = ref<string[]>([])
 const selectedReportCount = computed(() => selectedReportIds.value.length)
+const compression = ref<ReportCompression>('balanced')
+const compressionDescriptions: Record<ReportCompression, string> = {
+  full: 'Zdjęcia w pełnej rozdzielczości. Największe pliki.',
+  high: 'Więcej szczegółów na potrzeby dużych ekranów i powiększeń.',
+  balanced: 'Mniejsze pliki z zachowaniem szczegółów przy typowym wyświetlaniu.',
+  small: 'Najmniejsze pliki do wysyłki. Mniej szczegółów przy powiększaniu.',
+}
 const error = ref('')
 const generating = ref(false)
 const done = ref(false)
@@ -141,7 +148,7 @@ async function generate() {
   stopPoll()
 
   try {
-    const started = await api.startGenerate(id.value, selectedReportIds.value)
+    const started = await api.startGenerate(id.value, selectedReportIds.value, compression.value)
     progressMessage.value = started.message
     progressDone.value = started.done
     progressTotal.value = started.total
@@ -275,6 +282,17 @@ onUnmounted(stopPoll)
         </div>
       </section>
 
+      <label class="field compression-field">
+        Poziom kompresji PDF i PPTX
+        <select v-model="compression" :disabled="generating" aria-describedby="compression-description">
+          <option value="full">Pełna rozdzielczość</option>
+          <option value="high">Wysoka jakość</option>
+          <option value="balanced">Zrównoważona</option>
+          <option value="small">Mocna kompresja</option>
+        </select>
+        <span id="compression-description">{{ compressionDescriptions[compression] }}</span>
+      </label>
+
       <div v-if="generating || progressMessage" class="progress-block">
         <div class="progress-meta">
           <span>{{ progressMessage || 'Generowanie…' }}</span>
@@ -351,6 +369,9 @@ onUnmounted(stopPoll)
 }
 .picker-summary {
   margin: 0.2rem 0 0;
+}
+.compression-field {
+  max-width: 29rem;
 }
 .report-options {
   display: grid;

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { GenerateProgress } from './generate.js'
 import { generateReportsZip } from './generate.js'
+import type { ReportCompression } from './reportCompression.js'
 
 export type GenerateJob = {
   id: string
@@ -21,17 +22,10 @@ export function getJob(jobId: string) {
   return jobs.get(jobId)
 }
 
-/** Whether reports of this project are being generated right now. */
-export function isGenerating(projectId: string) {
-  for (const job of jobs.values()) {
-    if (job.projectId === projectId && job.status === 'running') return true
-  }
-  return false
-}
-
 export function startGenerateJob(
   projectId: string,
   selectedRecipientIds?: string[],
+  compression?: ReportCompression,
 ): GenerateJob {
   const id = randomUUID()
   const job: GenerateJob = {
@@ -57,6 +51,7 @@ export function startGenerateJob(
           job.message = p.message
         },
         selectedRecipientIds,
+        compression,
       )
       job.zipPath = zipPath
       job.status = 'done'

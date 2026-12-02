@@ -76,6 +76,8 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   return res as unknown as T
 }
 
+export type ReportCompression = 'full' | 'high' | 'balanced' | 'small'
+
 export const api = {
   listProjects: () => request<ProjectListItem[]>('/api/projects'),
   createProject: (name: string) =>
@@ -216,7 +218,7 @@ export const api = {
     ),
   latestGenerateDownloadUrl: (id: string) =>
     `/api/projects/${id}/generate/latest/download`,
-  startGenerate: (id: string, recipientIds: string[]) =>
+  startGenerate: (id: string, recipientIds: string[], compression: ReportCompression) =>
     request<{
       jobId: string
       status: string
@@ -227,7 +229,7 @@ export const api = {
     }>(`/api/projects/${id}/generate/start`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ recipientIds }),
+      body: JSON.stringify({ recipientIds, compression }),
     }),
   generateStatus: (id: string, jobId: string) =>
     request<{
